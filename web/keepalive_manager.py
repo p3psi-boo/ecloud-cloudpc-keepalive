@@ -178,10 +178,8 @@ class AccountKeepaliveManager:
                 self._record_error(str(e))
                 self._log("ERROR", f"[{current_round}] 账号保活异常: {e}")
 
-            for _ in range(interval):
-                if self._stop_event.is_set():
-                    break
-                time.sleep(1)
+            if self._stop_event.wait(interval):
+                break
 
         with self._lock:
             self._running = False
@@ -376,11 +374,8 @@ class KeepaliveManager:
                     self._consecutive_errors += 1
                 self._log("ERROR", f"[{current_round}] 保活异常: {e}")
 
-            # 等待 interval 秒，但每秒检查 stop 信号（便于快速停止）
-            for _ in range(interval):
-                if self._stop_event.is_set():
-                    break
-                time.sleep(1)
+            if self._stop_event.wait(interval):
+                break
 
         with self._lock:
             self._running = False

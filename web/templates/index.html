@@ -183,7 +183,7 @@ document.getElementById("btn-login").onclick = function() {
   var self = this;
   api("POST", "/api/login", {username: u, password: p}).then(function(res){
     if (res.status === "success") {
-      onLoginSuccess();
+      onLoginSuccess(res);
     } else if (res.status === "need_sms") {
       showSmsSection(res);
     } else {
@@ -246,7 +246,7 @@ document.getElementById("btn-verify").onclick = function() {
   api("POST", "/api/verify-sms", {mobile: mobile, code: code, login_type: _loginType}).then(function(res){
     if (res.status === "success") {
       document.getElementById("sms-section").style.display = "none";
-      onLoginSuccess();
+      onLoginSuccess(res);
     } else {
       showError(res.error || "验证失败");
     }
@@ -261,27 +261,21 @@ document.getElementById("btn-verify").onclick = function() {
 // ---------------------------------------------------------------------------
 // 登录成功后的 UI 切换
 // ---------------------------------------------------------------------------
-function onLoginSuccess() {
+function onLoginSuccess(status) {
   document.getElementById("login-section").style.display = "none";
   document.getElementById("console-section").style.display = "block";
   document.getElementById("status-badge").className = "badge badge-on";
   document.getElementById("status-badge").textContent = "已登录";
-  loadStatus();
+  showIdentity(status);
   loadDesktops();
 }
 
 // ---------------------------------------------------------------------------
-// 状态 & 桌面列表
+// 身份信息 & 桌面列表
 // ---------------------------------------------------------------------------
-function loadStatus() {
-  api("GET", "/api/status").then(function(res){
-    if (res.logged_in) {
-      document.getElementById("info-username").textContent = res.username || "";
-      document.getElementById("info-device").textContent = res.device_uid || "";
-    }
-  }).catch(function(e){
-    showError("状态检查失败: " + e.message);
-  });
+function showIdentity(status) {
+  document.getElementById("info-username").textContent = status.username || "";
+  document.getElementById("info-device").textContent = status.device_uid || "";
 }
 
 function loadDesktops() {
@@ -422,37 +416,10 @@ function updateButtons(running, health) {
 }
 
 // ---------------------------------------------------------------------------
-// 轮询：保活状态 + 日志
+// 轮询：一次拉取两种保活状态和增量日志
 // ---------------------------------------------------------------------------
-setInterval(function(){
-  api("GET", "/api/account-keepalive/status").then(function(res){
-    updateAccountButtons(res.running, res.health);
-    if (res.running) {
-      document.getElementById("account-ka-rounds").textContent = res.rounds || 0;
-      document.getElementById("account-ka-success").textContent = res.last_success_at || "-";
-      var errEl = document.getElementById("account-ka-error");
-      errEl.textContent = res.last_error || "无";
-      errEl.style.color = res.last_error ? "#e74c3c" : "#27ae60";
-    }
-  }).catch(function(e){
-    console.error("account keepalive status poll failed", e);
-  });
-}, 2000);
-
-setInterval(function(){
-  api("GET", "/api/keepalive/status").then(function(res){
-    updateButtons(res.running, res.health);
-    if (res.running) {
-      document.getElementById("ka-rounds").textContent = res.rounds || 0;
-      document.getElementById("ka-uptime").textContent = res.last_uptime || "-";
-      var errEl = document.getElementById("ka-error");
-      errEl.textContent = res.last_error || "无";
-      errEl.style.color = res.last_error ? "#e74c3c" : "#27ae60";
-    }
-  }).catch(function(e){
-    console.error("keepalive status poll failed", e);
-  });
-}, 2000);
+var _runtimePollTimer = null;
+var _runtimePollRunning = false;
 
 function appendLogLine(log) {
   var box = document.getElementById("log-box");
@@ -465,21 +432,65 @@ function appendLogLine(log) {
   box.scrollTop = box.scrollHeight;
 }
 
-setInterval(function(){
-  api("GET", "/api/all-logs?desktop_since=" + _lastDesktopLogSeq + "&account_since=" + _lastAccountLogSeq).then(function(res){
-    if (!res.logs || res.logs.length === 0) return;
-    res.logs.forEach(function(log){
+function updateRuntimeStatus(res) {
+  var account = res.account_keepalive;
+  updateAccountButtons(account.running, account.health);
+  if (account.running) {
+    document.getElementById("account-ka-rounds").textContent = account.rounds || 0;
+    document.getElementById("account-ka-success").textContent = account.last_success_at || "-";
+    var accountError = document.getElementById("account-ka-error");
+    accountError.textContent = account.last_error || "无";
+    accountError.style.color = account.last_error ? "#e74c3c" : "#27ae60";
+  }
+
+  var desktop = res.keepalive;
+  updateButtons(desktop.running, desktop.health);
+  if (desktop.running) {
+    document.getElementById("ka-rounds").textContent = desktop.rounds || 0;
+    document.getElementById("ka-uptime").textContent = desktop.last_uptime || "-";
+    var desktopError = document.getElementById("ka-error");
+    desktopError.textContent = desktop.last_error || "无";
+    desktopError.style.color = desktop.last_error ? "#e74c3c" : "#27ae60";
+  }
+
+  (res.logs || []).forEach(function(log){
       if (log.source === "桌面") {
         _lastDesktopLogSeq = Math.max(_lastDesktopLogSeq, log.seq);
       } else if (log.source === "账号") {
         _lastAccountLogSeq = Math.max(_lastAccountLogSeq, log.seq);
       }
       appendLogLine(log);
-    });
-  }).catch(function(e){
-    console.error("log poll failed", e);
   });
-}, 1500);
+}
+
+function scheduleRuntimePoll() {
+  clearTimeout(_runtimePollTimer);
+  if (!document.hidden) {
+    _runtimePollTimer = setTimeout(pollRuntime, 5000);
+  }
+}
+
+function pollRuntime() {
+  if (document.hidden || _runtimePollRunning) return;
+  _runtimePollRunning = true;
+  var url = "/api/runtime?desktop_since=" + _lastDesktopLogSeq + "&account_since=" + _lastAccountLogSeq;
+  api("GET", url).then(updateRuntimeStatus).catch(function(e){
+    console.error("runtime poll failed", e);
+  }).finally(function(){
+    _runtimePollRunning = false;
+    scheduleRuntimePoll();
+  });
+}
+
+document.addEventListener("visibilitychange", function(){
+  if (document.hidden) {
+    clearTimeout(_runtimePollTimer);
+  } else {
+    pollRuntime();
+  }
+});
+
+pollRuntime();
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -499,7 +510,7 @@ function setError(msg) {
 
 // 启动时检查登录状态
 api("GET", "/api/status").then(function(res){
-  if (res.logged_in) { onLoginSuccess(); }
+  if (res.logged_in) { onLoginSuccess(res); }
   else if (res.error) { showError(res.error); }
 }).catch(function(e){
   showError("状态检查失败: " + e.message);

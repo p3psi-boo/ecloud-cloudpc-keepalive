@@ -48,7 +48,9 @@ class WebUiStatusTests(unittest.TestCase):
         self.assertEqual(server._app_state["cfg"]["username"], "user")
         self.assertEqual(server._app_state["cfg"]["password"], "password")
         self.assertEqual(server._app_state["cfg"]["access_token"], "fresh-token")
-        self.assertEqual(save_cfg.call_count, 2)
+        self.assertTrue(data["logged_in"])
+        self.assertEqual(data["username"], "user")
+        save_cfg.assert_called_once()
 
     def test_dashboard_path_serves_web_ui(self):
         app = server.create_app()
@@ -82,6 +84,24 @@ class WebUiStatusTests(unittest.TestCase):
              patch.object(server._account_ka, "get_logs", return_value=[]) as account_logs:
             app.test_client().get("/api/all-logs?desktop_since=100&account_since=20")
 
+        desktop_logs.assert_called_once_with(100)
+        account_logs.assert_called_once_with(20)
+
+    def test_runtime_combines_statuses_and_incremental_logs(self):
+        app = server.create_app()
+        desktop_status = {"running": True, "health": "ok"}
+        account_status = {"running": False, "health": "stopped"}
+
+        with patch.object(server._ka, "get_status", return_value=desktop_status), \
+             patch.object(server._account_ka, "get_status", return_value=account_status), \
+             patch.object(server._ka, "get_logs", return_value=[]) as desktop_logs, \
+             patch.object(server._account_ka, "get_logs", return_value=[]) as account_logs:
+            data = app.test_client().get(
+                "/api/runtime?desktop_since=100&account_since=20"
+            ).get_json()
+
+        self.assertEqual(data["keepalive"], desktop_status)
+        self.assertEqual(data["account_keepalive"], account_status)
         desktop_logs.assert_called_once_with(100)
         account_logs.assert_called_once_with(20)
 
@@ -167,7 +187,7 @@ class WebUiStatusTests(unittest.TestCase):
         self.assertNotIn("access_token", server._app_state["cfg"])
         self.assertFalse(server._app_state["cfg"]["account_keepalive_autostart"])
         self.assertFalse(server._app_state["cfg"]["keepalive_autostart"])
-        self.assertEqual(save_cfg.call_count, 3)
+        save_cfg.assert_called_once()
 
 
 class KeepaliveManagerTests(unittest.TestCase):
@@ -202,7 +222,7 @@ class KeepaliveManagerTests(unittest.TestCase):
         session.last_uptime = "1小时2分3秒"
 
         with patch("web.keepalive_manager.desktop_session.DesktopSession", return_value=session), \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, "CCA-test", "", "", 1, relogin)
 
         self.assertEqual(session.keepalive_once.call_count, 2)
@@ -221,7 +241,7 @@ class KeepaliveManagerTests(unittest.TestCase):
         session.last_uptime = "1小时2分3秒"
 
         with patch("web.keepalive_manager.desktop_session.DesktopSession", return_value=session) as session_cls, \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, "CCA-test", "MID-test", "ticket-test", 1, relogin_fn=None)
 
         session_cls.assert_called_once_with(fake_http, "CCA-test", "MID-test", ticket="ticket-test")
@@ -239,7 +259,7 @@ class KeepaliveManagerTests(unittest.TestCase):
         session.last_uptime = "1小时2分3秒"
 
         with patch("web.keepalive_manager.desktop_session.DesktopSession", return_value=session), \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, "CCA-test", "", "", 1, relogin)
 
         relogin.assert_called_once()
@@ -259,7 +279,7 @@ class KeepaliveManagerTests(unittest.TestCase):
         session.last_error_token_expired = False
 
         with patch("web.keepalive_manager.desktop_session.DesktopSession", return_value=session), \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, "CCA-test", "", "", 1, relogin)
 
         relogin.assert_not_called()
@@ -275,7 +295,7 @@ class AccountKeepaliveManagerTests(unittest.TestCase):
         fake_http = Mock()
 
         with patch("web.keepalive_manager.account_keepalive.keepalive_once", return_value=True) as keepalive_once, \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, 1, relogin_fn=None)
 
         keepalive_once.assert_called_once_with(fake_http)
@@ -290,7 +310,7 @@ class AccountKeepaliveManagerTests(unittest.TestCase):
         relogin = Mock(return_value="fresh-token")
 
         with patch("web.keepalive_manager.account_keepalive.keepalive_once", side_effect=[False, True]) as keepalive_once, \
-             patch("web.keepalive_manager.time.sleep", side_effect=lambda _seconds: manager._stop_event.set()):
+             patch.object(manager._stop_event, "wait", side_effect=lambda _seconds: True):
             manager._run(fake_http, 1, relogin)
 
         self.assertEqual(keepalive_once.call_count, 2)
@@ -368,7 +388,7 @@ class DesktopStartPreflightTests(unittest.TestCase):
         self.assertEqual(server._app_state["cfg"]["machine_id"], "MID-test")
         self.assertTrue(server._app_state["cfg"]["keepalive_autostart"])
         self.assertEqual(server._app_state["cfg"]["keepalive_interval"], 60)
-        self.assertEqual(save_cfg.call_count, 2)
+        save_cfg.assert_called_once()
 
     def test_stop_disables_persisted_autostart(self):
         app = server.create_app()
@@ -416,25 +436,16 @@ class DesktopStartPreflightTests(unittest.TestCase):
         self.assertEqual(kwargs["ticket"], "ticket-test")
         self.assertEqual(kwargs["interval"], 60)
 
-    def test_autostart_reloads_config_when_memory_state_is_stale(self):
+    def test_autostart_does_not_poll_disk_when_disabled(self):
         server._app_state["cfg"] = {"keepalive_autostart": False}
-        fake_http = object()
-        server._app_state["http"] = fake_http
 
-        with patch("web.server._load_cfg", return_value={
-            "access_token": "valid-token",
-            "instance_id": "CCA-test",
-            "machine_id": "MID-test",
-            "keepalive_autostart": True,
-            "keepalive_interval": 90,
-        }), patch.object(server._ka, "is_running", return_value=False), \
+        with patch("web.server._load_cfg") as load_cfg, \
+             patch.object(server._ka, "is_running", return_value=False), \
              patch.object(server._ka, "start", return_value=True) as start:
-            self.assertTrue(server._ensure_keepalive_autostart("test"))
+            self.assertFalse(server._ensure_keepalive_autostart("test"))
 
-        start.assert_called_once()
-        self.assertTrue(server._app_state["cfg"]["keepalive_autostart"])
-        self.assertEqual(start.call_args.kwargs["machine_id"], "MID-test")
-        self.assertEqual(start.call_args.kwargs["interval"], 90)
+        load_cfg.assert_not_called()
+        start.assert_not_called()
 
     def test_account_keepalive_start_persists_autostart(self):
         app = server.create_app()
@@ -502,6 +513,17 @@ class FrontendRegressionTests(unittest.TestCase):
         self.assertIn("_lastAccountLogSeq", html)
         self.assertIn("desktop_since=", html)
         self.assertIn("account_since=", html)
+
+    def test_runtime_polling_is_combined_and_pauses_in_background(self):
+        html = Path("web/templates/index.html").read_text(encoding="utf-8")
+
+        self.assertIn('"/api/runtime?desktop_since="', html)
+        self.assertIn("setTimeout(pollRuntime, 5000)", html)
+        self.assertIn('addEventListener("visibilitychange"', html)
+        self.assertNotIn('api("GET", "/api/account-keepalive/status")', html)
+        self.assertNotIn('api("GET", "/api/keepalive/status")', html)
+        self.assertNotIn('api("GET", "/api/all-logs?', html)
+        self.assertEqual(html.count('api("GET", "/api/status")'), 1)
 
 
 if __name__ == "__main__":

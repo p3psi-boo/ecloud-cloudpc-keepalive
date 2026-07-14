@@ -9,7 +9,6 @@ import logging
 import os
 import sys
 import threading
-import time
 
 from flask import Flask, request, jsonify, render_template
 
@@ -50,6 +49,7 @@ _account_ka = AccountKeepaliveManager()
 _ka = KeepaliveManager()
 _watchdog_lock = threading.Lock()
 _watchdog_started = False
+_watchdog_event = threading.Event()
 _WATCHDOG_INTERVAL = int(os.environ.get("CLOUD_PC_KEEPALIVE_WATCHDOG_INTERVAL", "60"))
 
 
@@ -145,6 +145,17 @@ def _set_token(token: str):
             _app_state["http"].set_token(token)
 
 
+def _login_success_payload(token: str) -> dict:
+    cfg = _app_state["cfg"]
+    return {
+        "status": "success",
+        "logged_in": True,
+        "token": token[:20] + "...",
+        "username": cfg.get("username", ""),
+        "device_uid": cfg.get("device_uid", ""),
+    }
+
+
 def _relogin_with_saved_credentials() -> str | None:
     """Use saved username/password to refresh an expired access token."""
     with _lock:
@@ -178,12 +189,7 @@ def _ensure_keepalive_autostart(reason: str = "watchdog") -> bool:
 
     cfg = _app_state["cfg"]
     if not cfg.get("keepalive_autostart"):
-        disk_cfg = _load_cfg()
-        if not disk_cfg.get("keepalive_autostart"):
-            return False
-        with _lock:
-            _app_state["cfg"] = disk_cfg
-            cfg = disk_cfg
+        return False
 
     instance_id = cfg.get("instance_id", "")
     if not instance_id:
@@ -227,12 +233,7 @@ def _ensure_account_keepalive_autostart(reason: str = "watchdog") -> bool:
 
     cfg = _app_state["cfg"]
     if not cfg.get("account_keepalive_autostart"):
-        disk_cfg = _load_cfg()
-        if not disk_cfg.get("account_keepalive_autostart"):
-            return False
-        with _lock:
-            _app_state["cfg"] = disk_cfg
-            cfg = disk_cfg
+        return False
 
     if not cfg.get("access_token"):
         log.warning("account keepalive autostart skipped: no access_token")
@@ -257,13 +258,12 @@ def _ensure_account_keepalive_autostart(reason: str = "watchdog") -> bool:
 
 
 def _keepalive_autostart_watchdog(interval: int):
-    while True:
+    while not _watchdog_event.wait(interval):
         try:
             _ensure_account_keepalive_autostart()
             _ensure_keepalive_autostart()
         except Exception:
             log.exception("keepalive autostart watchdog failed")
-        time.sleep(interval)
 
 
 def _start_keepalive_autostart_watchdog(interval: int | None = None):
@@ -273,13 +273,32 @@ def _start_keepalive_autostart_watchdog(interval: int | None = None):
         if _watchdog_started:
             return
         _watchdog_started = True
-    seconds = interval if interval is not None else _WATCHDOG_INTERVAL
+    seconds = max(1, interval if interval is not None else _WATCHDOG_INTERVAL)
+    try:
+        _ensure_account_keepalive_autostart("startup")
+        _ensure_keepalive_autostart("startup")
+    except Exception:
+        log.exception("keepalive autostart failed")
     threading.Thread(
         target=_keepalive_autostart_watchdog,
         args=(seconds,),
         daemon=True,
         name="keepalive-autostart-watchdog",
     ).start()
+
+
+def _merged_logs(desktop_since: int, account_since: int) -> list[dict]:
+    logs = []
+    for entry in _ka.get_logs(desktop_since):
+        item = dict(entry)
+        item["source"] = "桌面"
+        logs.append(item)
+    for entry in _account_ka.get_logs(account_since):
+        item = dict(entry)
+        item["source"] = "账号"
+        logs.append(item)
+    logs.sort(key=lambda item: (item.get("created_at", ""), item["seq"], item["source"]))
+    return logs
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +397,7 @@ def create_app() -> Flask:
         if result["status"] == login.LoginResult.SUCCESS:
             token = result["access_token"]
             _set_token(token)
-            _save_cfg(_app_state["cfg"])
-            return jsonify({"status": "success", "token": token[:20] + "..."})
+            return jsonify(_login_success_payload(token))
 
         if result["status"] == login.LoginResult.NEED_DEVICE_TRUST:
             with _lock:
@@ -496,7 +514,7 @@ def create_app() -> Flask:
         if r["status"] == login.LoginResult.SUCCESS:
             token = r["access_token"]
             _set_token(token)
-            return jsonify({"status": "success", "token": token[:20] + "..."})
+            return jsonify(_login_success_payload(token))
         log.warning("verify sms failed: login_type=%s result=%s",
                     login_type, json.dumps(_safe_log_obj(r), ensure_ascii=False))
         return jsonify({
@@ -642,9 +660,6 @@ def create_app() -> Flask:
                     return jsonify({"error": f"没有可保活桌面：{detail}"})
                 instance_id = selected.instance_id
                 machine_id = selected.machine_id
-                cfg["instance_id"] = instance_id
-                cfg["machine_id"] = selected.machine_id
-                _save_cfg(cfg)
             except EcloudError as e:
                 return jsonify({"error": f"拉取桌面列表失败: {e.message}"})
         else:
@@ -664,12 +679,12 @@ def create_app() -> Flask:
                 log.info("desktop preflight ok: instance=%s uptime=%s", instance_id[:20], uptime)
             except EcloudError as e:
                 return jsonify({"error": f"桌面不可保活: {e.message}"})
-            cfg["instance_id"] = instance_id
-            if machine_id:
-                cfg["machine_id"] = machine_id
-            if ticket:
-                cfg["ticket"] = ticket
-            _save_cfg(cfg)
+
+        cfg["instance_id"] = instance_id
+        if machine_id:
+            cfg["machine_id"] = machine_id
+        if ticket:
+            cfg["ticket"] = ticket
 
         ok = _ka.start(
             http,
@@ -707,39 +722,40 @@ def create_app() -> Flask:
         since = int(request.args.get("since", 0))
         desktop_since = int(request.args.get("desktop_since", since))
         account_since = int(request.args.get("account_since", since))
-        logs = []
-        for entry in _ka.get_logs(desktop_since):
-            item = dict(entry)
-            item["source"] = "桌面"
-            logs.append(item)
-        for entry in _account_ka.get_logs(account_since):
-            item = dict(entry)
-            item["source"] = "账号"
-            logs.append(item)
-        logs.sort(key=lambda item: (item.get("created_at", ""), item["seq"], item["source"]))
-        return jsonify({"logs": logs})
+        return jsonify({"logs": _merged_logs(desktop_since, account_since)})
+
+    @app.route("/api/runtime")
+    def api_runtime():
+        desktop_since = int(request.args.get("desktop_since", 0))
+        account_since = int(request.args.get("account_since", 0))
+        return jsonify({
+            "account_keepalive": _account_ka.get_status(),
+            "keepalive": _ka.get_status(),
+            "logs": _merged_logs(desktop_since, account_since),
+        })
 
     # -----------------------------------------------------------------------
     # 登出
     # -----------------------------------------------------------------------
     @app.route("/api/logout", methods=["POST"])
     def api_logout():
-        _persist_account_keepalive_autostart(False)
-        _persist_keepalive_autostart(False)
+        with _lock:
+            cfg = _app_state["cfg"]
+            cfg["account_keepalive_autostart"] = False
+            cfg["keepalive_autostart"] = False
         if _account_ka.is_running():
             _account_ka.stop()
         if _ka.is_running():
             _ka.stop()
-        cfg = _app_state["cfg"]
         if cfg.get("access_token"):
             try:
                 http = _get_or_create_http()
                 login.logout(http)
             except Exception:
                 pass
-        cfg.pop("access_token", None)
-        _save_cfg(cfg)
         with _lock:
+            cfg.pop("access_token", None)
+            _save_cfg(cfg)
             _app_state["http"] = None
         return jsonify({"ok": True})
 
